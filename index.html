@@ -1,0 +1,741 @@
+<!doctype html>
+
+<html lang="ru">
+
+<head>
+
+<meta charset="utf-8">
+
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+
+<meta name="theme-color" content="#241a17">
+
+<meta name="description" content="Последний рецепт — уютный кулинарный симулятор с неожиданной хоррор-развязкой.">
+
+<title>Последний рецепт</title>
+
+<style>
+
+:root{color-scheme:dark;--ink:#f7ecd8;--gold:#eab96f;--brown:#30211b}
+
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#171312;touch-action:none;user-select:none;-webkit-user-select:none;font-family:Georgia,'Times New Roman',serif}
+
+body{position:fixed;inset:0}
+
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:default}
+
+#rotateHint{display:none;position:fixed;left:50%;bottom:env(safe-area-inset-bottom,12px);transform:translateX(-50%);padding:8px 13px;border:1px solid #ffffff22;border-radius:20px;background:#1a110dcc;color:#f5dfbd;font:12px system-ui;pointer-events:none;white-space:nowrap}
+
+@media (max-aspect-ratio: 5/7){#rotateHint{display:block;opacity:.72}}
+
+</style>
+
+</head>
+
+<body>
+
+<canvas id="game" aria-label="Игра Последний рецепт"></canvas>
+
+<div id="rotateHint">В альбомной ориентации кухня просторнее</div>
+
+<script>
+
+'use strict';
+
+/* ПОСЛЕДНИЙ РЕЦЕПТ — автономная Canvas 2D игра */
+
+const STATES=Object.freeze({MENU:'MENU',PREPARATION:'PREPARATION',CUTTING:'CUTTING',BREADING:'BREADING',FRYING:'FRYING',PLATING:'PLATING',STRANGE_EVENTS:'STRANGE_EVENTS',CHICKEN_ASSEMBLY:'CHICKEN_ASSEMBLY',JUMPSCARE:'JUMPSCARE',DEATH_SCREEN:'DEATH_SCREEN'});
+
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+
+const lerp=(a,b,t)=>a+(b-a)*t;
+
+const ease=(t)=>{t=clamp(t,0,1);return t*t*(3-2*t)};
+
+const rand=(a,b)=>a+Math.random()*(b-a);
+
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+
+class SceneManager{
+
+  constructor(game){this.game=game;this.transition=0;this.direction=0;this.lock=false;}
+
+  goto(next){
+
+    if(this.game.state===next||this.lock)return;
+
+    this.lock=true;this.game.state=next;this.game.stateTime=0;this.game.messageTimer=0;this.transition=1;this.direction=-1;
+
+    this.game.onEnterState(next);
+
+    this.lock=false;
+
+  }
+
+  update(dt){if(this.transition>0)this.transition=Math.max(0,this.transition-dt*2.7);}
+
+  draw(ctx,w,h){if(this.transition>0){ctx.save();ctx.globalAlpha=this.transition*.36;ctx.fillStyle='#160f0d';ctx.fillRect(0,0,w,h);ctx.restore();}}
+
+}
+
+class InputManager{
+
+  constructor(game,canvas){this.game=game;this.canvas=canvas;this.pointer=null;this.start=null;this.last=null;this.drag=null;this.down=false;
+
+    canvas.addEventListener('pointerdown',e=>this.onDown(e),{passive:false});
+
+    canvas.addEventListener('pointermove',e=>this.onMove(e),{passive:false});
+
+    canvas.addEventListener('pointerup',e=>this.onUp(e),{passive:false});
+
+    canvas.addEventListener('pointercancel',e=>this.onUp(e),{passive:false});
+
+    window.addEventListener('contextmenu',e=>e.preventDefault());
+
+  }
+
+  point(e){const r=this.canvas.getBoundingClientRect();return{x:e.clientX-r.left,y:e.clientY-r.top};}
+
+  onDown(e){e.preventDefault();this.game.audio.unlock();this.canvas.setPointerCapture?.(e.pointerId);const p=this.point(e);this.pointer=p;this.start=p;this.last=p;this.down=true;this.drag=null;this.game.pointerDown(p);}
+
+  onMove(e){if(!this.down)return;e.preventDefault();const p=this.point(e);this.pointer=p;this.game.pointerMove(p,this.last);this.last=p;}
+
+  onUp(e){if(!this.down)return;e.preventDefault();const p=this.point(e);this.pointer=p;this.game.pointerUp(p,this.start);this.down=false;this.start=null;this.last=null;this.drag=null;}
+
+}
+
+class AudioManager{
+
+  constructor(){this.ctx=null;this.master=null;this.musicGain=null;this.sfxGain=null;this.theme='cozy';this.musicVolume=.62;this.sfxVolume=.72;this.muted=false;this.nextNote=0;this.step=0;this.sizzle=null;this.noiseBuffer=null;this.ready=false;this.lastScare=false;}
+
+  unlock(){
+
+    if(this.ready){if(this.ctx?.state==='suspended')this.ctx.resume();return;}
+
+    const AC=window.AudioContext||window.webkitAudioContext;if(!AC)return;
+
+    try{this.ctx=new AC();this.master=this.ctx.createGain();this.musicGain=this.ctx.createGain();this.sfxGain=this.ctx.createGain();
+
+      this.musicGain.connect(this.master);this.sfxGain.connect(this.master);this.master.connect(this.ctx.destination);
+
+      this.master.gain.value=1;this.musicGain.gain.value=this.musicVolume;this.sfxGain.gain.value=this.sfxVolume;
+
+      const len=this.ctx.sampleRate*2;this.noiseBuffer=this.ctx.createBuffer(1,len,this.ctx.sampleRate);const data=this.noiseBuffer.getChannelData(0);for(let i=0;i<len;i++)data[i]=(Math.random()*2-1)*.5;
+
+      this.ready=true;this.ctx.resume();this.nextNote=this.ctx.currentTime+.08;this.play('ui');
+
+    }catch(err){console.warn('Audio unavailable',err);}
+
+  }
+
+  setVolumes(music,sfx){this.musicVolume=clamp(music,0,1);this.sfxVolume=clamp(sfx,0,1);this.applyVolumes();}
+
+  setMuted(v){this.muted=!!v;this.applyVolumes();}
+
+  applyVolumes(){if(!this.ready)return;const now=this.ctx.currentTime;this.musicGain.gain.setTargetAtTime(this.muted?0:this.musicVolume,now,.08);this.sfxGain.gain.setTargetAtTime(this.muted?0:this.sfxVolume,now,.05);}
+
+  setTheme(theme){if(this.theme===theme)return;this.theme=theme;this.step=0;if(this.ready){this.nextNote=this.ctx.currentTime+.08;this.musicGain.gain.setTargetAtTime(this.muted?0:this.musicVolume*(theme==='silent'?.001:1),this.ctx.currentTime,theme==='tense'?.8:.45);}}
+
+  tone(freq,duration,when,vol=.08,type='sine',target=this.musicGain){if(!this.ready||!freq)return;const o=this.ctx.createOscillator(),g=this.ctx.createGain();o.type=type;o.frequency.setValueAtTime(freq,when);g.gain.setValueAtTime(.0001,when);g.gain.exponentialRampToValueAtTime(Math.max(.0002,vol),when+.035);g.gain.exponentialRampToValueAtTime(.0001,when+duration);o.connect(g);g.connect(target);o.start(when);o.stop(when+duration+.03);}
+
+  scheduleMusic(){if(!this.ready||this.theme==='silent'||this.muted)return;const now=this.ctx.currentTime;if(now-this.nextNote>1)this.nextNote=now+.04;const themes={
+
+      cozy:{tempo:.58,notes:[523.25,659.25,783.99,659.25,587.33,698.46,880,698.46,523.25,659.25,783.99,987.77,880,783.99,659.25,587.33],bass:[130.81,164.81,146.83,110]},
+
+      tense:{tempo:.82,notes:[220,233.08,261.63,207.65,246.94,196,233.08,174.61,220,261.63,207.65,185],bass:[55,58.27,51.91,46.25]},
+
+      assembly:{tempo:.48,notes:[164.81,174.61,220,207.65,155.56,185,196,146.83,164.81,207.65,233.08,174.61],bass:[41.2,43.65,55,38.89]},
+
+      death:{tempo:.43,notes:[392,311.13,349.23,261.63,415.3,311.13,233.08,293.66,392,349.23,261.63,207.65],bass:[65.41,77.78,58.27,51.91]}
+
+    };
+
+    const th=themes[this.theme]||themes.cozy;
+
+    while(this.nextNote<now+.17){const idx=this.step%th.notes.length;const when=this.nextNote;const n=th.notes[idx];
+
+      this.tone(n,.32,when,this.theme==='cozy'?.045:.035,'sine');
+
+      if(this.step%2===0)this.tone(n*2,.18,when+.04,this.theme==='cozy'?.018:.009,'triangle');
+
+      if(this.step%4===0)this.tone(th.bass[Math.floor(this.step/4)%th.bass.length],.62,when,.035,'triangle');
+
+      if(this.theme==='assembly'&&this.step%3===0)this.tone(n*.5,.6,when+.12,.025,'sawtooth');
+
+      this.nextNote+=th.tempo;this.step++;
+
+    }
+
+  }
+
+  update(){this.scheduleMusic();}
+
+  play(kind){if(!this.ready||this.muted)return;const t=this.ctx.currentTime;const noise=(dur,vol,filter=2500)=>{const s=this.ctx.createBufferSource(),f=this.ctx.createBiquadFilter(),g=this.ctx.createGain();s.buffer=this.noiseBuffer;f.type='lowpass';f.frequency.value=filter;g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(vol,t+.012);g.gain.exponentialRampToValueAtTime(.0001,t+dur);s.connect(f);f.connect(g);g.connect(this.sfxGain);s.start(t);s.stop(t+dur+.02);};
+
+    if(kind==='ui'){this.tone(740,.08,t,.045,'triangle',this.sfxGain);this.tone(990,.07,t+.04,.025,'sine',this.sfxGain);}
+
+    else if(kind==='slice'){noise(.12,.12,3200);this.tone(180,.07,t,.03,'triangle',this.sfxGain);}
+
+    else if(kind==='drop'){this.tone(230,.12,t,.07,'sine',this.sfxGain);this.tone(120,.15,t+.025,.025,'triangle',this.sfxGain);}
+
+    else if(kind==='pour'){noise(.34,.075,1500);this.tone(440,.18,t,.018,'sine',this.sfxGain);}
+
+    else if(kind==='stir'){noise(.22,.045,1200);this.tone(330,.12,t,.022,'triangle',this.sfxGain);}
+
+    else if(kind==='flip'){this.tone(620,.09,t,.04,'triangle',this.sfxGain);noise(.12,.035,2800);}
+
+    else if(kind==='plate'){this.tone(540,.15,t,.045,'sine',this.sfxGain);this.tone(810,.13,t+.06,.025,'triangle',this.sfxGain);}
+
+    else if(kind==='clock'){this.tone(880,.22,t,.035,'sine',this.sfxGain);}
+
+    else if(kind==='metal'){this.tone(155,.8,t,.025,'sawtooth',this.sfxGain);this.tone(620,.5,t+.09,.018,'sine',this.sfxGain);}
+
+    else if(kind==='scare'){this.lastScare=true;this.tone(58,.65,t,.17,'sawtooth',this.sfxGain);this.tone(92,.48,t,.12,'square',this.sfxGain);noise(.42,.14,900);this.tone(880,.09,t+.025,.06,'sawtooth',this.sfxGain);}
+
+    else if(kind==='death'){this.tone(392,.38,t,.04,'square',this.sfxGain);this.tone(293.66,.48,t+.16,.035,'triangle',this.sfxGain);}
+
+  }
+
+  setSizzle(on){if(!this.ready)return;if(on&&this.sizzle)return;if(!on&&this.sizzle){try{this.sizzle.source.stop();}catch{}this.sizzle=null;return;}if(on){const source=this.ctx.createBufferSource(),filter=this.ctx.createBiquadFilter(),gain=this.ctx.createGain();source.buffer=this.noiseBuffer;source.loop=true;filter.type='lowpass';filter.frequency.value=1900;gain.gain.value=.0001;source.connect(filter);filter.connect(gain);gain.connect(this.sfxGain);source.start();gain.gain.setTargetAtTime(.035,this.ctx.currentTime,.25);this.sizzle={source,gain};}}
+
+  stopAll(){this.setSizzle(false);this.setTheme('silent');}
+
+}
+
+class AnimationManager{
+
+  static move(obj,dt,speed=8){const k=1-Math.exp(-speed*dt);obj.x=lerp(obj.x,obj.tx,k);obj.y=lerp(obj.y,obj.ty,k);obj.rotation=lerp(obj.rotation||0,obj.tr||0,k);}
+
+}
+
+class ParticleSystem{
+
+  constructor(){this.items=[];}
+
+  burst(x,y,count,color,spread=1){for(let i=0;i<count;i++){const a=rand(0,Math.PI*2),v=rand(25,120)*spread;this.items.push({x,y,vx:Math.cos(a)*v,vy:Math.sin(a)*v-rand(5,35),life:rand(.35,.9),max:rand(.35,.9),size:rand(1.5,4),color});}}
+
+  update(dt){for(const p of this.items){p.life-=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy+=95*dt;p.vx*=Math.pow(.985,dt*60);}this.items=this.items.filter(p=>p.life>0);}
+
+  draw(ctx){for(const p of this.items){ctx.globalAlpha=clamp(p.life/p.max,0,1);ctx.fillStyle=p.color;ctx.beginPath();ctx.arc(p.x,p.y,p.size,0,Math.PI*2);ctx.fill();}ctx.globalAlpha=1;}
+
+  clear(){this.items.length=0;}
+
+}
+
+class Ingredient{constructor(id,label,color){this.id=id;this.label=label;this.color=color;this.done=false;}}
+
+class ChickenPiece{
+
+  constructor(id,x,y,w,h,rotation=0){this.id=id;this.x=x;this.y=y;this.w=w;this.h=h;this.rotation=rotation;this.tx=x;this.ty=y;this.tr=rotation;this.coat=0;this.inPan=false;this.inPlate=false;this.elapsed=0;this.cookedTime=0;this.side=0;this.done=false;this.dragging=false;this.seed=id*19.7;}
+
+}
+
+class FryingPan{constructor(){this.x=0;this.y=0;this.rx=0;this.ry=0;this.sizzle=false;}}
+
+class Plate{constructor(){this.x=0;this.y=0;this.rx=0;this.ry=0;}}
+
+class KitchenRenderer{
+
+  constructor(game){this.game=game;}
+
+  rounded(ctx,x,y,w,h,r,fill,stroke=null,lw=1){ctx.beginPath();ctx.roundRect(x,y,w,h,r);if(fill){ctx.fillStyle=fill;ctx.fill();}if(stroke){ctx.lineWidth=lw;ctx.strokeStyle=stroke;ctx.stroke();}}
+
+  drawBackground(ctx,w,h,time,cold=0){
+
+    const g=ctx.createLinearGradient(0,0,0,h);g.addColorStop(0,cold?'#293137':'#44302a');g.addColorStop(.57,cold?'#4c4540':'#765346');g.addColorStop(1,'#241a17');ctx.fillStyle=g;ctx.fillRect(0,0,w,h);
+
+    // плиточная стена
+
+    const wallBottom=h*.61;ctx.save();ctx.beginPath();ctx.rect(0,0,w,wallBottom);ctx.clip();
+
+    for(let y=0;y<wallBottom;y+=Math.max(28,h*.055)){for(let x=-35;x<w+35;x+=Math.max(45,w*.095)){const shift=(Math.floor(y/Math.max(28,h*.055))%2)*22;this.rounded(ctx,x+shift,y,Math.max(44,w*.09)-3,Math.max(25,h*.052)-3,4,cold?'#9c9284':'#c6a88a','#745b4c',1);ctx.strokeStyle='#ffffff12';ctx.beginPath();ctx.moveTo(x+shift+6,y+5);ctx.lineTo(x+shift+Math.max(20,w*.04),y+5);ctx.stroke();}}
+
+    ctx.restore();
+
+    // шкафы наверху
+
+    const cabY=h*.035,cabH=h*.2;for(let i=0;i<4;i++){const cw=w*.205,x=w*.018+i*w*.245;const cg=ctx.createLinearGradient(x,cabY,x+cw,cabY+cabH);cg.addColorStop(0,'#805033');cg.addColorStop(.5,'#5e3827');cg.addColorStop(1,'#3b261e');this.rounded(ctx,x,cabY,cw,cabH,7,cg,'#c28b56',2);this.rounded(ctx,x+7,cabY+7,cw-14,cabH-14,4,null,'#d7a66e55',1);ctx.fillStyle='#d6a36a';ctx.beginPath();ctx.arc(x+cw/2,cabY+cabH*.54,3,0,7);ctx.fill();}
+
+    // окно и занавески
+
+    const wx=w*.36,wy=h*.09,ww=w*.28,wh=h*.28;this.rounded(ctx,wx,wy,ww,wh,6,'#392c29','#d6ae80',5);const sky=ctx.createLinearGradient(0,wy,0,wy+wh);sky.addColorStop(0,cold?'#71818a':'#9ab9bb');sky.addColorStop(1,cold?'#394b55':'#e3bd89');this.rounded(ctx,wx+8,wy+8,ww-16,wh-16,3,sky);ctx.fillStyle='#e7d4a9';ctx.fillRect(wx+ww*.49,wy+8,5,wh-16);ctx.fillRect(wx+8,wy+wh*.56,ww-16,4);
+
+    ctx.fillStyle=cold?'#6c7776':'#9a654b';ctx.beginPath();ctx.moveTo(wx-8,wy-8);ctx.quadraticCurveTo(wx+ww*.25,wy+wh*.12,wx+ww*.3,wy+wh*.74);ctx.lineTo(wx+ww*.2,wy+wh*.96);ctx.quadraticCurveTo(wx+ww*.16,wy+wh*.5,wx-8,wy+wh*.45);ctx.fill();ctx.beginPath();ctx.moveTo(wx+ww+8,wy-8);ctx.quadraticCurveTo(wx+ww*.75,wy+wh*.12,wx+ww*.7,wy+wh*.74);ctx.lineTo(wx+ww*.8,wy+wh*.96);ctx.quadraticCurveTo(wx+ww*.84,wy+wh*.5,wx+ww+8,wy+wh*.45);ctx.fill();
+
+    // полки с баночками
+
+    const sy=h*.41;this.rounded(ctx,w*.05,sy,w*.34,7,3,'#4c2b1d','#b37d4d',1);for(let i=0;i<5;i++){const x=w*.07+i*w*.062;this.drawJar(ctx,x,sy-28,18,27,['#d8b27e','#b7a16d','#c66c42','#8d9865','#d7c6a0'][i]);}
+
+    // вытяжка
+
+    ctx.fillStyle='#827a70';ctx.beginPath();ctx.moveTo(w*.72,h*.16);ctx.lineTo(w*.9,h*.16);ctx.lineTo(w*.87,h*.31);ctx.lineTo(w*.75,h*.31);ctx.closePath();ctx.fill();this.rounded(ctx,w*.765,h*.08,w*.11,h*.1,5,'#6d6963','#b7aa94',2);ctx.fillStyle='#b7a992';ctx.fillRect(w*.76,h*.305,w*.13,4);
+
+    // часы
+
+    const cx=w*.91,cy=h*.39,r=Math.min(w,h)*.047;ctx.fillStyle='#3b261e';ctx.beginPath();ctx.arc(cx,cy,r+4,0,7);ctx.fill();ctx.fillStyle='#e7d4b0';ctx.beginPath();ctx.arc(cx,cy,r,0,7);ctx.fill();ctx.strokeStyle='#4b382d';ctx.lineWidth=2;const clockT=this.game.clockStopped?0:time;ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(cx+Math.sin(clockT*.18)*r*.58,cy-Math.cos(clockT*.18)*r*.58);ctx.moveTo(cx,cy);ctx.lineTo(cx+Math.cos(clockT*.025)*r*.45,cy+Math.sin(clockT*.025)*r*.45);ctx.stroke();
+
+    // plant
+
+    const px=w*.92,py=h*.6;this.rounded(ctx,px-13,py-25,27,34,5,'#b16e48','#e3b47a',1);for(let i=0;i<5;i++){ctx.save();ctx.translate(px,py-22);ctx.rotate((i-2)*.34);ctx.fillStyle=['#6c8c59','#78985f','#557b50'][i%3];ctx.beginPath();ctx.ellipse(0,-25,7,19,0,0,Math.PI*2);ctx.fill();ctx.restore();}
+
+    // свет
+
+    const lx=w*.5,ly=h*.07;const light=ctx.createRadialGradient(lx,ly,10,lx,ly,Math.max(w,h)*.62);light.addColorStop(0,cold?'#c2d0cb22':'#ffd89a30');light.addColorStop(1,'#00000000');ctx.fillStyle=light;ctx.fillRect(0,0,w,h);
+
+    // столешница
+
+    const top=h*.59;const cg=ctx.createLinearGradient(0,top,0,h);cg.addColorStop(0,cold?'#655b50':'#a8754d');cg.addColorStop(.16,cold?'#403a34':'#71472f');cg.addColorStop(1,'#32241e');ctx.fillStyle=cg;ctx.fillRect(0,top,w,h-top);ctx.fillStyle='#d0a276';ctx.fillRect(0,top,w,6);ctx.strokeStyle='#ffffff12';for(let i=0;i<8;i++){const y=top+22+i*23;ctx.beginPath();ctx.moveTo(0,y);ctx.bezierCurveTo(w*.24,y+6,w*.6,y-5,w,y+4);ctx.stroke();}
+
+    // полотенце
+
+    ctx.save();ctx.translate(w*.08,h*.78);ctx.rotate(-.08);this.rounded(ctx,-w*.035,-5,w*.18,h*.12,8,'#e6d9bd','#b8a58d',1);for(let i=0;i<5;i++){ctx.strokeStyle='#b17b62';ctx.beginPath();ctx.moveTo(-w*.03+i*8,0);ctx.lineTo(-w*.03+i*8,h*.1);ctx.stroke();}ctx.restore();
+
+    if(cold>0){ctx.fillStyle=`rgba(92,126,150,${.08+cold*.16})`;ctx.fillRect(0,0,w,h);}
+
+  }
+
+  drawJar(ctx,x,y,w,h,color){this.rounded(ctx,x,y,w,h,4,'#c7aa7b','#4a3023',1);this.rounded(ctx,x+2,y+5,w-4,h-7,3,color);ctx.fillStyle='#dfc49a';ctx.fillRect(x-1,y-2,w+2,5);ctx.fillStyle='#ffffff30';ctx.fillRect(x+4,y+7,2,h-12);}
+
+  drawBoard(ctx,x,y,w,h){ctx.save();ctx.translate(x,y);ctx.fillStyle='#00000035';ctx.beginPath();ctx.ellipse(0,h*.4,w*.54,h*.17,0,0,7);ctx.fill();const g=ctx.createLinearGradient(0,-h/2,0,h/2);g.addColorStop(0,'#d9aa76');g.addColorStop(.45,'#ad7047');g.addColorStop(1,'#74462e');ctx.beginPath();ctx.roundRect(-w/2,-h/2,w,h,13);ctx.fillStyle=g;ctx.fill();ctx.strokeStyle='#e8bd89';ctx.lineWidth=3;ctx.stroke();for(let i=0;i<7;i++){ctx.strokeStyle='#4b2e20'+'26';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(-w*.44,-h*.35+i*h*.11);ctx.bezierCurveTo(-w*.2,-h*.3+i*h*.11,w*.2,-h*.4+i*h*.11,w*.43,-h*.34+i*h*.11);ctx.stroke();}ctx.fillStyle='#6b442d';ctx.beginPath();ctx.arc(w*.41,0,3,0,7);ctx.fill();ctx.restore();}
+
+  drawFillet(ctx,x,y,w,h,cuts=0){ctx.save();ctx.translate(x,y);const g=ctx.createLinearGradient(0,-h/2,0,h/2);g.addColorStop(0,'#f3c9a7');g.addColorStop(.5,'#dda98b');g.addColorStop(1,'#b97866');ctx.shadowColor='#43251e66';ctx.shadowBlur=12;ctx.shadowOffsetY=6;ctx.fillStyle=g;ctx.beginPath();ctx.moveTo(-w*.44,-h*.22);ctx.bezierCurveTo(-w*.32,-h*.58,w*.18,-h*.56,w*.43,-h*.22);ctx.bezierCurveTo(w*.52,-h*.04,w*.42,h*.34,w*.12,h*.43);ctx.bezierCurveTo(-w*.2,h*.54,-w*.53,h*.24,-w*.44,-h*.22);ctx.fill();ctx.shadowBlur=0;ctx.strokeStyle='#fff0dc88';ctx.lineWidth=3;ctx.beginPath();ctx.moveTo(-w*.24,-h*.25);ctx.quadraticCurveTo(0,-h*.38,w*.22,-h*.2);ctx.stroke();for(let i=0;i<cuts;i++){const xx=-w*.32+i*w*.105;ctx.strokeStyle='#9b5b4f';ctx.lineWidth=2.2;ctx.beginPath();ctx.moveTo(xx,-h*.4);ctx.lineTo(xx+w*.08,h*.36);ctx.stroke();}ctx.restore();}
+
+  drawPiece(ctx,p,opts={}){
+
+    const golden=opts.raw?0:opts.golden??1;ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.rotation||0);const sx=p.w,sy=p.h;
+
+    ctx.shadowColor='#1c100b66';ctx.shadowBlur=opts.shadow===false?0:8;ctx.shadowOffsetY=4;
+
+    const g=ctx.createLinearGradient(-sx/2,-sy/2,sx/2,sy/2);if(opts.raw){g.addColorStop(0,'#edc3a2');g.addColorStop(.5,'#d79e83');g.addColorStop(1,'#b97866');}else{const rr=Math.round(204+golden*30),gg=Math.round(181-golden*54),bb=Math.round(151-golden*83);g.addColorStop(0,`rgb(${Math.min(255,rr+24)},${Math.min(255,gg+17)},${Math.min(255,bb+7)})`);g.addColorStop(.48,`rgb(${rr},${gg},${bb})`);g.addColorStop(1,`rgb(${Math.max(0,rr-67)},${Math.max(0,gg-64)},${Math.max(0,bb-48)})`);}
+
+    ctx.fillStyle=g;ctx.beginPath();ctx.moveTo(-sx*.49,-sy*.05);ctx.bezierCurveTo(-sx*.48,-sy*.5,-sx*.1,-sy*.58,sx*.2,-sy*.38);ctx.bezierCurveTo(sx*.62,-sy*.22,sx*.52,sy*.25,sx*.14,sy*.42);ctx.bezierCurveTo(-sx*.2,sy*.57,-sx*.58,sy*.3,-sx*.49,-sy*.05);ctx.fill();ctx.shadowBlur=0;
+
+    ctx.strokeStyle=opts.raw?'#fff0d055':'#f6c56a99';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(-sx*.27,-sy*.14);ctx.quadraticCurveTo(0,-sy*.42,sx*.25,-sy*.13);ctx.stroke();
+
+    if(!opts.raw){for(let i=0;i<7;i++){const xx=Math.sin(p.seed+i*2.1)*sx*.32,yy=Math.cos(p.seed*1.3+i*1.7)*sy*.27;ctx.fillStyle=i%2?'#713a1d99':'#f5d17c';ctx.beginPath();ctx.ellipse(xx,yy,1.6,2.4,xx,0,7);ctx.fill();}}
+
+    if(opts.herb){ctx.fillStyle='#6b974c';ctx.beginPath();ctx.ellipse(0,0,4,2,0,0,7);ctx.fill();}
+
+    ctx.restore();
+
+  }
+
+  drawBowl(ctx,x,y,r,label,color,fill=0){ctx.save();ctx.translate(x,y);ctx.fillStyle='#00000035';ctx.beginPath();ctx.ellipse(0,r*.58,r*1.14,r*.28,0,0,7);ctx.fill();const g=ctx.createLinearGradient(0,-r*.2,0,r);g.addColorStop(0,'#f9f1dc');g.addColorStop(.48,'#d7c8ad');g.addColorStop(1,'#88755f');ctx.beginPath();ctx.ellipse(0,0,r,r*.52,0,0,7);ctx.fillStyle='#f0e5cf';ctx.fill();ctx.beginPath();ctx.ellipse(0,0,r*.86,r*.38,0,0,7);ctx.fillStyle='#9b8671';ctx.fill();ctx.beginPath();ctx.ellipse(0,-r*.04,r*.78,r*.3,0,0,7);ctx.fillStyle=fill?color:'#e4d7c2';ctx.fill();if(fill){for(let i=0;i<13;i++){ctx.fillStyle=i%2?'#ffffff66':'#7b573833';ctx.beginPath();ctx.arc(Math.sin(i*12.7)*r*.58,Math.cos(i*8.3)*r*.18,2,0,7);ctx.fill();}}ctx.strokeStyle='#fff7e2';ctx.lineWidth=3;ctx.beginPath();ctx.ellipse(0,0,r*.95,r*.45,0,0,7);ctx.stroke();ctx.restore();ctx.fillStyle='#f6ead5';ctx.font=`600 ${Math.max(11,r*.25)}px Georgia`;ctx.textAlign='center';ctx.fillText(label,x,y+r*.88);}
+
+  drawPan(ctx,x,y,rx,ry){ctx.save();ctx.translate(x,y);ctx.fillStyle='#00000055';ctx.beginPath();ctx.ellipse(0,ry*.45,rx*1.1,ry*.55,0,0,7);ctx.fill();const hg=ctx.createLinearGradient(-rx,0,rx,0);hg.addColorStop(0,'#443e3b');hg.addColorStop(.5,'#aaa59a');hg.addColorStop(1,'#47423e');ctx.save();ctx.rotate(.04);ctx.beginPath();ctx.roundRect(rx*.72,-ry*.13,rx*.83,ry*.26,ry*.12);ctx.fillStyle=hg;ctx.fill();ctx.strokeStyle='#d0cbc0';ctx.lineWidth=4;ctx.stroke();ctx.restore();const rim=ctx.createLinearGradient(0,-ry,0,ry);rim.addColorStop(0,'#e0ddd4');rim.addColorStop(.32,'#777a78');rim.addColorStop(.7,'#3b3937');rim.addColorStop(1,'#c4bcb0');ctx.beginPath();ctx.ellipse(0,0,rx,ry,0,0,7);ctx.fillStyle=rim;ctx.fill();ctx.beginPath();ctx.ellipse(0,-ry*.035,rx*.91,ry*.83,0,0,7);const inner=ctx.createRadialGradient(-rx*.28,-ry*.4,5,0,0,rx);inner.addColorStop(0,'#444645');inner.addColorStop(.6,'#202425');inner.addColorStop(1,'#111617');ctx.fillStyle=inner;ctx.fill();ctx.strokeStyle='#c9c6bd';ctx.lineWidth=3;ctx.beginPath();ctx.ellipse(0,0,rx*.94,ry*.86,0,0,7);ctx.stroke();ctx.strokeStyle='#ffffff22';ctx.lineWidth=5;ctx.beginPath();ctx.ellipse(-rx*.12,-ry*.34,rx*.52,ry*.25,-.2,Math.PI*1.12,Math.PI*1.85);ctx.stroke();ctx.restore();}
+
+  drawPlate(ctx,x,y,rx,ry){ctx.save();ctx.translate(x,y);ctx.fillStyle='#0000003c';ctx.beginPath();ctx.ellipse(0,ry*.36,rx*1.1,ry*.56,0,0,7);ctx.fill();const g=ctx.createLinearGradient(0,-ry,0,ry);g.addColorStop(0,'#ffffff');g.addColorStop(.55,'#e9e4dc');g.addColorStop(1,'#aaa39a');ctx.beginPath();ctx.ellipse(0,0,rx,ry,0,0,7);ctx.fillStyle=g;ctx.fill();ctx.strokeStyle='#ffffff';ctx.lineWidth=4;ctx.stroke();ctx.beginPath();ctx.ellipse(0,0,rx*.79,ry*.76,0,0,7);ctx.strokeStyle='#c9c4bb';ctx.lineWidth=2;ctx.stroke();ctx.beginPath();ctx.ellipse(0,-ry*.04,rx*.72,ry*.68,0,0,7);ctx.fillStyle='#f8f6f0';ctx.fill();ctx.restore();}
+
+  drawSteam(ctx,x,y,scale,t,strange=false){ctx.save();ctx.globalAlpha=.22;ctx.strokeStyle=strange?'#aabcc0':'#fff7e8';ctx.lineWidth=2.5*scale;for(let i=0;i<3;i++){ctx.beginPath();const xx=x+(i-1)*18*scale;ctx.moveTo(xx,y);ctx.bezierCurveTo(xx-12*scale,y-18*scale+Math.sin(t*1.4+i)*4,xx+12*scale,y-34*scale,xx+Math.sin(t*2+i)*8*scale,y-53*scale);ctx.stroke();}ctx.restore();}
+
+}
+
+class UIManager{
+
+  constructor(game){this.game=game;this.buttons=[];this.sliderRects=[];}
+
+  begin(){this.buttons.length=0;this.sliderRects.length=0;}
+
+  button(ctx,x,y,w,h,label,action,opt={}){const hover=this.game.pointer&&this.game.pointer.x>=x-w/2&&this.game.pointer.x<=x+w/2&&this.game.pointer.y>=y-h/2&&this.game.pointer.y<=y+h/2;const dark=opt.dark??false;ctx.save();ctx.shadowColor='#00000055';ctx.shadowBlur=hover?18:9;ctx.shadowOffsetY=5;const g=ctx.createLinearGradient(x-w/2,y-h/2,x-w/2,y+h/2);g.addColorStop(0,hover?(dark?'#71403b':'#f2cd91'):(dark?'#57302d':'#d5a66b'));g.addColorStop(1,hover?(dark?'#3b2022':'#b97945'):(dark?'#291b1c':'#885238'));this.game.renderer.rounded(ctx,x-w/2,y-h/2,w,h,8,g,hover?'#f9d79c':'#4a2d23',2);ctx.shadowBlur=0;ctx.strokeStyle='#ffffff42';ctx.lineWidth=1;ctx.strokeRect(x-w/2+5,y-h/2+5,w-10,h-10);ctx.fillStyle=opt.text||'#fff3dc';ctx.font=`bold ${opt.font||Math.max(13,17*this.game.unit)}px Georgia`;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(label,x,y+1);ctx.restore();this.buttons.push({x:x-w/2,y:y-h/2,w,h,action});}
+
+  label(ctx,text,x,y,size,color='#f5e8d1',align='center'){ctx.save();ctx.textAlign=align;ctx.textBaseline='middle';ctx.font=`${size}px Georgia`;ctx.fillStyle='#1b100d99';ctx.fillText(text,x+1,y+3);ctx.fillStyle=color;ctx.fillText(text,x,y);ctx.restore();}
+
+  bubble(ctx,text,y){const w=Math.min(this.game.W*.86,720*this.game.unit),h=46*this.game.unit;ctx.save();this.game.renderer.rounded(ctx,this.game.W/2-w/2,y-h/2,w,h,12,'#201713d9','#d5aa74aa',1.5);ctx.fillStyle='#f7ead4';ctx.font=`${Math.max(13,17*this.game.unit)}px Georgia`;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(text,this.game.W/2,y);ctx.restore();}
+
+  progress(ctx,x,y,w,value,label){this.game.renderer.rounded(ctx,x-w/2,y-7,w,14,7,'#1b1715aa','#e5c28c66',1);this.game.renderer.rounded(ctx,x-w/2+2,y-5,Math.max(0,(w-4)*clamp(value,0,1)),10,5,'#dda85f');ctx.fillStyle='#f5e8d1';ctx.font=`${Math.max(11,13*this.game.unit)}px Georgia`;ctx.textAlign='center';ctx.fillText(label,x,y+22);}
+
+}
+
+class HorrorSequence{
+
+  constructor(game){this.game=game;this.triggeredScare=false;this.steps=0;}
+
+  begin(){this.triggeredScare=false;this.steps=0;this.game.horrorTime=0;this.game.audio.setTheme('tense');}
+
+  update(dt){const g=this.game;g.horrorTime+=dt;const t=g.horrorTime;
+
+    if(t>3.1&&this.steps<1){this.steps=1;g.clockStopped=true;g.audio.play('clock');}
+
+    if(t>5.3&&this.steps<2){this.steps=2;g.audio.play('metal');}
+
+    if(t>7.5&&this.steps<3){this.steps=3;g.showHorrorLine=1;}
+
+    if(t>10.2&&this.steps<4){this.steps=4;g.showHorrorLine=2;}
+
+    if(t>13.0)g.scene.goto(STATES.CHICKEN_ASSEMBLY);
+
+  }
+
+}
+
+class Game{
+
+  constructor(canvas){this.canvas=canvas;this.ctx=canvas.getContext('2d',{alpha:false});this.W=0;this.H=0;this.unit=1;this.dpr=1;this.state=STATES.MENU;this.stateTime=0;this.lastTime=0;this.running=true;this.pointer=null;this.buttons=[];this.message='';this.messageTimer=0;this.scene=new SceneManager(this);this.audio=new AudioManager();this.renderer=new KitchenRenderer(this);this.ui=new UIManager(this);this.particles=new ParticleSystem();this.horror=new HorrorSequence(this);this.input=new InputManager(this,canvas);
+
+    this.settings={music:.62,sfx:.72,muted:false};this.settingsOpen=false;this.aboutOpen=false;this.dragItem=null;this.cutStart=null;this.cutEnd=null;this.cuts=0;this.cutLines=[];this.pieces=[];this.ingredients=[new Ingredient('flour','МУКА','#e3d4b7'),new Ingredient('spice','СПЕЦИИ','#c96d43'),new Ingredient('crumb','ПАНИРОВКА','#d7a55c')];this.bowlsDone={flour:false,spice:false,crumb:false};this.stirProgress={flour:0,spice:0,crumb:0};this.activeStir=null;this.pan=new FryingPan();this.plate=new Plate();this.platedCount=0;this.clockStopped=false;this.showHorrorLine=0;this.assemblyTime=0;this.jumpscareStarted=false;this.deathPlayed=false;this.cold=0;this.starSeed=Array.from({length:42},()=>({x:Math.random(),y:Math.random(),r:rand(.5,2),a:rand(.08,.4)}));this.resize();window.addEventListener('resize',()=>this.resize(),{passive:true});window.addEventListener('orientationchange',()=>this.resize(),{passive:true});this.resetRun(false);this.state=STATES.MENU;this.loop=this.loop.bind(this);requestAnimationFrame(this.loop);
+
+  }
+
+  resize(){const r=this.canvas.getBoundingClientRect();this.W=Math.max(320,r.width);this.H=Math.max(320,r.height);this.dpr=Math.min(window.devicePixelRatio||1,2);this.canvas.width=Math.round(this.W*this.dpr);this.canvas.height=Math.round(this.H*this.dpr);this.ctx.setTransform(this.dpr,0,0,this.dpr,0,0);this.unit=clamp(Math.min(this.W/850,this.H/620),.72,1.18);}
+
+  resetRun(enter=true){this.stateTime=0;this.message='';this.messageTimer=0;this.cuts=0;this.cutLines=[];this.cutStart=null;this.cutEnd=null;this.pieces=[];this.ingredients=[new Ingredient('flour','МУКА','#e3d4b7'),new Ingredient('spice','СПЕЦИИ','#c96d43'),new Ingredient('crumb','ПАНИРОВКА','#d7a55c')];this.bowlsDone={flour:false,spice:false,crumb:false};this.stirProgress={flour:0,spice:0,crumb:0};this.activeStir=null;this.platedCount=0;this.clockStopped=false;this.showHorrorLine=0;this.assemblyTime=0;this.jumpscareStarted=false;this.deathPlayed=false;this.horrorTime=0;this.cold=0;this.particles.clear();this.dragItem=null;this.audio.setSizzle(false);this.pan=new FryingPan();this.plate=new Plate();this.createPieces();if(enter)this.scene.goto(STATES.PREPARATION);}
+
+  createPieces(){const base=[[-.28,-.05,48,31],[-.12,-.18,42,30],[.10,-.18,47,32],[.27,-.03,39,28],[-.20,.18,43,30],[.02,.16,51,33],[.24,.17,38,27]];this.pieces=base.map((a,i)=>new ChickenPiece(i,0,0,a[2]*this.unit,a[3]*this.unit,rand(-.5,.5)));}
+
+  onEnterState(s){this.stateTime=0;this.dragItem=null;this.cutStart=null;this.cutEnd=null;this.messageTimer=0;
+
+    if(s===STATES.MENU){this.audio.setTheme('cozy');}
+
+    if(s===STATES.PREPARATION){this.audio.setTheme('cozy');this.message='Сегодня приготовим что-нибудь вкусное.';this.messageTimer=5;}
+
+    if(s===STATES.CUTTING){this.message='Проведи ножом через филе шесть раз.';this.messageTimer=5;this.cuts=0;this.cutLines=[];}
+
+    if(s===STATES.BREADING){this.message='Перетащи три ингредиента в миски, затем перемешай.';this.messageTimer=6;this.bowlsDone={flour:false,spice:false,crumb:false};this.stirProgress={flour:0,spice:0,crumb:0};}
+
+    if(s===STATES.FRYING){this.message='Перетащи кусочки на сковороду. Не забудь перевернуть каждый.';this.messageTimer=6;this.pieces.forEach(p=>p.coat=1);this.audio.setSizzle(true);}
+
+    if(s===STATES.PLATING){this.audio.setSizzle(false);this.message='Разложи готовые кусочки на тарелке.';this.messageTimer=5;}
+
+    if(s===STATES.STRANGE_EVENTS){this.audio.setSizzle(false);this.message='Приятного аппетита!';this.messageTimer=2.6;this.horror.begin();}
+
+    if(s===STATES.CHICKEN_ASSEMBLY){this.audio.setTheme('assembly');this.assemblyTime=0;this.message='';this.pieces.forEach((p,i)=>{const targets=this.assemblyTargets();p.tx=targets[i].x;p.ty=targets[i].y;p.tr=targets[i].r;});}
+
+    if(s===STATES.JUMPSCARE){this.audio.setTheme('silent');this.jumpscareStarted=false;this.deathPlayed=false;}
+
+    if(s===STATES.DEATH_SCREEN){this.audio.setTheme('death');this.audio.play('death');}
+
+  }
+
+  assemblyTargets(){const cx=this.W*.5,cy=this.H*.53,u=this.unit;return[
+
+    {x:cx,y:cy+4*u,r:-.08},{x:cx-28*u,y:cy-31*u,r:.35},{x:cx+28*u,y:cy-28*u,r:-.28},{x:cx-77*u,y:cy+3*u,r:-.48},{x:cx+76*u,y:cy+5*u,r:.48},{x:cx-34*u,y:cy+64*u,r:-.72},{x:cx+37*u,y:cy+65*u,r:.68}
+
+  ];}
+
+  setMessage(text,duration=3){this.message=text;this.messageTimer=duration;}
+
+  loop(now){if(!this.running)return;const dt=this.lastTime?Math.min(.04,(now-this.lastTime)/1000):0;this.lastTime=now;this.update(dt);this.draw();requestAnimationFrame(this.loop);}
+
+  update(dt){this.stateTime+=dt;this.scene.update(dt);this.particles.update(dt);this.audio.update();if(this.messageTimer>0)this.messageTimer=Math.max(0,this.messageTimer-dt);
+
+    if(this.state===STATES.FRYING){this.pieces.forEach(p=>{if(p.inPan&&!p.done&&!p.dragging){p.elapsed+=dt;p.cookedTime+=dt;if(p.side===1&&p.elapsed>=2.35){p.done=true;this.particles.burst(p.x,p.y,5,'#f0c16e',.45);}}});}
+
+    if(this.state===STATES.PLATING){this.pieces.forEach(p=>{if(p.inPlate)AnimationManager.move(p,dt,7);});}
+
+    if(this.state===STATES.CHICKEN_ASSEMBLY){this.assemblyTime+=dt;this.pieces.forEach(p=>AnimationManager.move(p,dt,3.8));if(this.assemblyTime>8.5&&!this.jumpscareStarted){this.jumpscareStarted=true;this.scene.goto(STATES.JUMPSCARE);}}
+
+    if(this.state===STATES.STRANGE_EVENTS){this.cold=clamp(this.stateTime/10,0,1);this.horror.update(dt);if(this.stateTime>5){this.pieces.forEach((p,i)=>{p.x+=Math.sin(this.stateTime*1.5+i)*dt*2;p.y+=Math.cos(this.stateTime*1.2+i)*dt*1.5;});}}
+
+    if(this.state===STATES.JUMPSCARE){if(this.stateTime>.08&&!this.jumpscareStarted){this.jumpscareStarted=true;this.audio.play('scare');}if(this.stateTime>2.65)this.scene.goto(STATES.DEATH_SCREEN);}
+
+  }
+
+  layout(){const w=this.W,h=this.H,u=this.unit;return{w,h,u,cx:w/2,cy:h*.68,board:{x:w*.5,y:h*.76,w:Math.min(w*.74,430*u),h:160*u},pan:{x:w*.5,y:h*.72,rx:Math.min(w*.34,200*u),ry:Math.min(h*.18,100*u)},plate:{x:w*.5,y:h*.72,rx:Math.min(w*.34,190*u),ry:Math.min(h*.18,96*u)}};}
+
+  pointerDown(p){this.pointer=p;this.buttons=this.ui.buttons.slice();
+
+    if(this.state===STATES.MENU){if(this.settingsOpen){this.menuOverlayClick(p);return;}if(this.aboutOpen){this.aboutOpen=false;this.audio.play('ui');return;}const b=this.hitButton(p);if(b){this.activate(b.action);return;}return;}
+
+    if(this.state===STATES.DEATH_SCREEN){const b=this.hitButton(p);if(b){this.activate(b.action);return;}return;}
+
+    const stageButton=this.hitButton(p);if(stageButton){this.activate(stageButton.action);return;}
+
+    if(this.state===STATES.PREPARATION){const l=this.layout(),cx=l.cx,cy=this.H*.73;if(Math.hypot(p.x-cx,p.y-cy)<this.W*.24){this.audio.play('drop');this.scene.goto(STATES.CUTTING);}return;}
+
+    if(this.state===STATES.CUTTING){const l=this.layout();if(p.x>l.cx-l.board.w*.42&&p.x<l.cx+l.board.w*.42&&p.y>l.board.y-l.board.h*.48&&p.y<l.board.y+l.board.h*.48){this.cutStart=p;this.cutEnd=p;}return;}
+
+    if(this.state===STATES.BREADING){const items=this.ingredientSourcePositions();for(const it of items){if(!this.bowlsDone[it.id]&&Math.hypot(p.x-it.x,p.y-it.y)<38*this.unit){this.dragItem={type:'ingredient',id:it.id,x:p.x,y:p.y};return;}}
+
+      const bowls=this.bowlPositions();for(const b of bowls){if(this.bowlsDone[b.id]&&!this.mixed(b.id)&&Math.hypot(p.x-b.x,p.y-b.y)<b.r*.9){this.activeStir={id:b.id,last:p,total:0};return;}}return;}
+
+    if(this.state===STATES.FRYING){const pan=this.layout().pan;for(const pce of this.pieces){if(!pce.inPan&&!pce.dragging){const tray=this.pieceTrayPosition(pce.id);if(Math.hypot(p.x-tray.x,p.y-tray.y)<Math.max(pce.w,pce.h)*.9+10){this.dragItem={type:'pieceToPan',piece:pce,x:p.x,y:p.y};pce.dragging=true;return;}}
+
+        if(pce.inPan&&!pce.done&&Math.hypot(p.x-pce.x,p.y-pce.y)<Math.max(pce.w,pce.h)*.75){if(pce.elapsed>1.65&&pce.side===0){pce.side=1;pce.elapsed=0;this.audio.play('flip');this.particles.burst(pce.x,pce.y,5,'#f4c27a',.6);}return;}}
+
+      return;}
+
+    if(this.state===STATES.PLATING){for(const pce of this.pieces){if(!pce.inPlate&&!pce.dragging&&Math.hypot(p.x-pce.x,p.y-pce.y)<Math.max(pce.w,pce.h)*.8+10){this.dragItem={type:'pieceToPlate',piece:pce,x:p.x,y:p.y};pce.dragging=true;return;}}return;}
+
+  }
+
+  pointerMove(p,last){this.pointer=p;if(this.state===STATES.MENU&&this.settingsOpen&&this.input.down){const ph=Math.min(this.H*.58,400*this.unit),pw=Math.min(this.W*.86,470*this.unit),x=this.W*.5,sw=pw*.66;const my=this.H/2-ph*.04,sy=this.H/2+ph*.18;if(Math.abs(p.y-my)<22*this.unit&&Math.abs(p.x-x)<sw*.7){this.settings.music=clamp((p.x-(x-sw/2))/sw,0,1);this.audio.setVolumes(this.settings.music,this.settings.sfx);}else if(Math.abs(p.y-sy)<22*this.unit&&Math.abs(p.x-x)<sw*.7){this.settings.sfx=clamp((p.x-(x-sw/2))/sw,0,1);this.audio.setVolumes(this.settings.music,this.settings.sfx);}}if(this.state===STATES.CUTTING&&this.cutStart)this.cutEnd=p;
+
+    if(this.dragItem){this.dragItem.x=p.x;this.dragItem.y=p.y;if(this.dragItem.piece){this.dragItem.piece.x=p.x;this.dragItem.piece.y=p.y;}}
+
+    if(this.activeStir){const b=this.bowlPositions().find(x=>x.id===this.activeStir.id);if(b){this.activeStir.total+=dist(p,last);this.activeStir.last=p;}}
+
+  }
+
+  pointerUp(p,start){this.pointer=p;
+
+    if(this.dragItem){const d=this.dragItem;this.dragItem=null;
+
+      if(d.type==='ingredient'){const b=this.bowlPositions().find(x=>x.id===d.id);if(b&&Math.hypot(p.x-b.x,p.y-b.y)<b.r*1.15){this.bowlsDone[d.id]=true;this.audio.play('pour');this.particles.burst(b.x,b.y,18,this.ingredients.find(i=>i.id===d.id).color,.75);}else this.audio.play('drop');}
+
+      if(d.type==='pieceToPan'){const pan=this.layout().pan;if(Math.hypot(p.x-pan.x,p.y-pan.y)<pan.rx*.98&&Math.abs(p.y-pan.y)<pan.ry*1.25){const pc=d.piece;pc.inPan=true;pc.dragging=false;const index=this.pieces.filter(q=>q.inPan&&q!==pc).length;const a=index/7*Math.PI*2;pc.x=pan.x+Math.cos(a)*pan.rx*.49;pc.y=pan.y+Math.sin(a)*pan.ry*.43;pc.elapsed=0;pc.cookedTime=0;pc.side=0;pc.done=false;this.audio.play('drop');this.particles.burst(pc.x,pc.y,6,'#f7d58d',.5);}else{d.piece.dragging=false;this.resetPieceTray(d.piece);}}
+
+      if(d.type==='pieceToPlate'){const plate=this.layout().plate;if(Math.hypot(p.x-plate.x,p.y-plate.y)<plate.rx*1.05&&Math.abs(p.y-plate.y)<plate.ry*1.45){d.piece.inPlate=true;d.piece.dragging=false;this.platedCount++;const idx=this.platedCount-1;const positions=this.platePiecePositions();d.piece.tx=positions[idx].x;d.piece.ty=positions[idx].y;d.piece.tr=positions[idx].r;this.audio.play('plate');this.particles.burst(p.x,p.y,8,'#eeb75e',.6);if(this.platedCount===this.pieces.length){this.pieces.forEach(q=>{q.x=q.tx;q.y=q.ty;q.rotation=q.tr;});this.setMessage('Приятного аппетита!',3);this.scene.goto(STATES.STRANGE_EVENTS);}}else{d.piece.dragging=false;}}
+
+    }
+
+    if(this.state===STATES.CUTTING&&this.cutStart){const a=this.cutStart,b=p;const d=dist(a,b);if(d>36*this.unit){this.cuts++;this.cutLines.push({x1:a.x,y1:a.y,x2:b.x,y2:b.y});this.audio.play('slice');this.particles.burst((a.x+b.x)/2,(a.y+b.y)/2,4,'#e7c7a6',.4);if(this.cuts>=6){this.cuts=6;this.createCutPieces();this.setMessage('Отлично! Филе разделено на кусочки.',3);}}this.cutStart=null;this.cutEnd=null;}
+
+    if(this.activeStir){const id=this.activeStir.id;if(this.activeStir.total>55*this.unit){this.stirProgress[id]=1;this.audio.play('stir');this.particles.burst(this.bowlPositions().find(x=>x.id===id).x,this.bowlPositions().find(x=>x.id===id).y,10,'#e9d8b6',.6);}this.activeStir=null;}
+
+  }
+
+  createCutPieces(){const l=this.layout(),b=l.board;const positions=[[-.29,-.12],[-.10,-.19],[.13,-.17],[.31,-.05],[-.25,.18],[.0,.16],[.27,.2]];this.pieces.forEach((p,i)=>{p.x=b.x+positions[i][0]*b.w;p.y=b.y+positions[i][1]*b.h;p.tx=p.x;p.ty=p.y;p.w*=.92;p.h*=.9;p.rotation=rand(-.55,.55);p.tr=p.rotation;});}
+
+  resetPieceTray(p){const t=this.pieceTrayPosition(p.id);p.x=t.x;p.y=t.y;p.tx=t.x;p.ty=t.y;p.dragging=false;}
+
+  pieceTrayPosition(i){const l=this.layout();const x=l.w*(.20+(i%4)*.20);const y=l.h*.49+Math.floor(i/4)*34*l.u;return{x,y};}
+
+  ingredientSourcePositions(){const l=this.layout();return[{id:'flour',x:l.w*.2,y:l.h*.49},{id:'spice',x:l.w*.5,y:l.h*.49},{id:'crumb',x:l.w*.8,y:l.h*.49}];}
+
+  bowlPositions(){const l=this.layout(),r=Math.min(63*l.u,l.w*.12);return[{id:'flour',x:l.w*.2,y:l.h*.72,r},{id:'spice',x:l.w*.5,y:l.h*.72,r},{id:'crumb',x:l.w*.8,y:l.h*.72,r}];}
+
+  mixed(id){return this.stirProgress[id]>=1;}
+
+  platePiecePositions(){const p=this.layout().plate;const d=[[-.40,-.12],[-.16,-.28],[.15,-.3],[.4,-.08],[-.32,.22],[.04,.18],[.31,.2]];return d.map((q,i)=>({x:p.x+q[0]*p.rx*1.45,y:p.y+q[1]*p.ry*1.55,r:(i-3)*.14}));}
+
+  hitButton(p){for(let i=this.ui.buttons.length-1;i>=0;i--){const b=this.ui.buttons[i];if(p.x>=b.x&&p.x<=b.x+b.w&&p.y>=b.y&&p.y<=b.y+b.h)return b;}return null;}
+
+  activate(action){this.audio.play('ui');switch(action){case'start':this.settingsOpen=false;this.aboutOpen=false;this.resetRun(true);break;case'settings':this.settingsOpen=!this.settingsOpen;this.aboutOpen=false;break;case'about':this.aboutOpen=true;this.settingsOpen=false;break;case'close':this.settingsOpen=false;this.aboutOpen=false;break;case'continueCut':this.scene.goto(STATES.BREADING);break;case'continueBread':this.scene.goto(STATES.FRYING);break;case'plate':if(this.pieces.every(p=>p.done))this.scene.goto(STATES.PLATING);break;case'respawn':this.resetRun(true);break;case'menu':this.audio.setSizzle(false);this.resetRun(false);this.scene.goto(STATES.MENU);break;case'fullscreen':this.toggleFullscreen();break;}}
+
+  toggleFullscreen(){const el=document.documentElement;if(!document.fullscreenElement){el.requestFullscreen?.().catch(()=>{});}else document.exitFullscreen?.();}
+
+  menuOverlayClick(p){const w=this.W,h=this.H;if(this.settingsOpen){const ph=Math.min(h*.58,400*this.unit),pw=Math.min(w*.86,470*this.unit),x=w*.5,sliderW=pw*.66;const musicY=h/2-ph*.04,sfxY=h/2+ph*.18;if(Math.abs(p.y-musicY)<18*this.unit&&Math.abs(p.x-x)<sliderW*.62){this.settings.music=clamp((p.x-(x-sliderW/2))/sliderW,0,1);this.audio.setVolumes(this.settings.music,this.settings.sfx);return;}if(Math.abs(p.y-sfxY)<18*this.unit&&Math.abs(p.x-x)<sliderW*.62){this.settings.sfx=clamp((p.x-(x-sliderW/2))/sliderW,0,1);this.audio.setVolumes(this.settings.music,this.settings.sfx);return;}const b=this.hitButton(p);if(b){if(b.action==='mute'){this.settings.muted=!this.settings.muted;this.audio.setMuted(this.settings.muted);this.audio.play('ui');}else this.activate(b.action);return;}}
+
+    const b=this.hitButton(p);if(b)this.activate(b.action);
+
+  }
+
+  draw(){const ctx=this.ctx,w=this.W,h=this.H;ctx.clearRect(0,0,w,h);this.ui.begin();
+
+    if(this.state===STATES.MENU){this.drawMenu(ctx);}
+
+    else if(this.state===STATES.DEATH_SCREEN){this.drawDeath(ctx);}
+
+    else if(this.state===STATES.JUMPSCARE){this.drawJumpscare(ctx);}
+
+    else{this.drawKitchenScene(ctx);}
+
+    this.particles.draw(ctx);this.scene.draw(ctx,w,h);this.ui.buttons=this.ui.buttons.slice();
+
+  }
+
+  drawMenu(ctx){const w=this.W,h=this.H,u=this.unit;this.renderer.drawBackground(ctx,w,h,this.stateTime,0);
+
+    // притемнение и мягкая виньетка
+
+    const v=ctx.createRadialGradient(w*.5,h*.45,30,w*.5,h*.5,Math.max(w,h)*.75);v.addColorStop(0,'#140c0866');v.addColorStop(1,'#0e0909d9');ctx.fillStyle=v;ctx.fillRect(0,0,w,h);
+
+    this.ui.label(ctx,'АВТОРСКИЙ КУЛИНАРНЫЙ СИМУЛЯТОР',w/2,h*.20,Math.max(10,12*u),'#e7bf8f');
+
+    ctx.save();ctx.textAlign='center';ctx.shadowColor='#080504';ctx.shadowBlur=18;ctx.fillStyle='#fae1b5';ctx.font=`bold ${Math.max(35,51*u)}px Georgia`;ctx.fillText('ПОСЛЕДНИЙ',w/2,h*.31);ctx.fillStyle='#e3ad6c';ctx.font=`bold ${Math.max(39,58*u)}px Georgia`;ctx.fillText('РЕЦЕПТ',w/2,h*.39);ctx.restore();
+
+    this.ui.label(ctx,'Тёплая кухня. Простой ужин. Один маленький секрет.',w/2,h*.45,Math.max(12,15*u),'#f1dcc1');
+
+    const bw=Math.min(w*.64,320*u),bh=48*u;this.ui.button(ctx,w/2,h*.59,bw,bh,'НАЧАТЬ ГОТОВИТЬ','start',{font:Math.max(13,17*u)});this.ui.button(ctx,w/2,h*.68,bw*.82,bh*.82,'НАСТРОЙКИ','settings',{font:Math.max(12,15*u)});this.ui.button(ctx,w/2,h*.765,bw*.82,bh*.82,'ОБ ИГРЕ','about',{font:Math.max(12,15*u)});
+
+    this.ui.label(ctx,'ИГРАЙ СО ЗВУКОМ • 5–8 МИНУТ',w/2,h*.88,Math.max(10,12*u),'#c4a98b');
+
+    if(this.settingsOpen)this.drawSettings(ctx);if(this.aboutOpen)this.drawAbout(ctx);
+
+  }
+
+  drawSettings(ctx){const w=this.W,h=this.H,u=this.unit;ctx.fillStyle='#100b09b8';ctx.fillRect(0,0,w,h);const pw=Math.min(w*.86,470*u),ph=Math.min(h*.58,400*u);this.renderer.rounded(ctx,w/2-pw/2,h/2-ph/2,pw,ph,16,'#3a2921','#dbb17b',2);this.ui.label(ctx,'НАСТРОЙКИ',w/2,h/2-ph*.34,Math.max(23,30*u),'#f5d8a8');const sx=w/2,sw=pw*.66;
+
+    this.ui.label(ctx,'Громкость музыки',sx,h/2-ph*.12,Math.max(13,16*u));this.drawSlider(ctx,sx,h/2-ph*.04,sw,this.settings.music);
+
+    this.ui.label(ctx,'Громкость эффектов',sx,h/2+ph*.10,Math.max(13,16*u));this.drawSlider(ctx,sx,h/2+ph*.18,sw,this.settings.sfx);
+
+    this.ui.button(ctx,w/2,h/2+ph*.31,pw*.56,39*u,this.settings.muted?'ВКЛЮЧИТЬ ЗВУК':'ВЫКЛЮЧИТЬ ЗВУК','mute',{font:13*u});this.ui.button(ctx,w/2,h/2+ph*.47,pw*.56,37*u,'ПОЛНЫЙ ЭКРАН','fullscreen',{font:13*u});this.ui.button(ctx,w/2+pw*.38,h/2-ph*.40,34*u,34*u,'×','close',{font:22*u});
+
+  }
+
+  drawSlider(ctx,x,y,w,v){this.renderer.rounded(ctx,x-w/2,y-4,w,8,4,'#211613','#9e7755',1);this.renderer.rounded(ctx,x-w/2,y-4,w*v,8,4,'#e4b66e');ctx.fillStyle='#fff1d2';ctx.beginPath();ctx.arc(x-w/2+w*v,y,9*this.unit,0,7);ctx.fill();ctx.strokeStyle='#6e442c';ctx.lineWidth=2;ctx.stroke();}
+
+  drawAbout(ctx){const w=this.W,h=this.H,u=this.unit;ctx.fillStyle='#120c0abf';ctx.fillRect(0,0,w,h);const pw=Math.min(w*.86,480*u),ph=Math.min(h*.56,360*u);this.renderer.rounded(ctx,w/2-pw/2,h/2-ph/2,pw,ph,14,'#3a2921','#d5a66d',2);this.ui.label(ctx,'ОБ ИГРЕ',w/2,h/2-ph*.32,Math.max(22,28*u),'#f5d8a8');const lines=['Ты — повар, который просто хочет приготовить ужин.','Нарежь филе, собери панировку и доведи курицу до готовности.','Все действия выполняются мышью или пальцем.','Лучше играть со звуком.'];ctx.textAlign='center';ctx.fillStyle='#f1e0c9';ctx.font=`${Math.max(12,15*u)}px Georgia`;lines.forEach((s,i)=>ctx.fillText(s,w/2,h/2-ph*.10+i*27*u));this.ui.button(ctx,w/2,h/2+ph*.35,pw*.5,42*u,'ПОНЯТНО','close',{font:14*u});}
+
+  drawKitchenScene(ctx){const w=this.W,h=this.H,u=this.unit;const cold=this.state===STATES.STRANGE_EVENTS?this.cold:this.state===STATES.CHICKEN_ASSEMBLY?clamp(this.assemblyTime/5,0,1)*.85:0;this.renderer.drawBackground(ctx,w,h,this.stateTime,cold);
+
+    this.drawTopHUD(ctx);
+
+    if(this.state===STATES.PREPARATION)this.drawPreparation(ctx);
+
+    if(this.state===STATES.CUTTING)this.drawCutting(ctx);
+
+    if(this.state===STATES.BREADING)this.drawBreading(ctx);
+
+    if(this.state===STATES.FRYING)this.drawFrying(ctx);
+
+    if(this.state===STATES.PLATING)this.drawPlating(ctx);
+
+    if(this.state===STATES.STRANGE_EVENTS)this.drawStrange(ctx);
+
+    if(this.state===STATES.CHICKEN_ASSEMBLY)this.drawAssembly(ctx);
+
+  }
+
+  drawTopHUD(ctx){const w=this.W,h=this.H,u=this.unit;this.renderer.rounded(ctx,w*.5-Math.min(w*.43,280*u),h*.035,Math.min(w*.86,560*u),34*u,9,'#211713c9','#c18d5a77',1);ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillStyle='#e9c99a';ctx.font=`bold ${Math.max(12,15*u)}px Georgia`;const names={PREPARATION:'ШАГ 1 / ПОДГОТОВКА',CUTTING:'ШАГ 2 / НАРЕЗКА',BREADING:'ШАГ 3 / ПАНИРОВКА',FRYING:'ШАГ 4 / ЖАРКА',PLATING:'ШАГ 5 / ПОДАЧА',STRANGE_EVENTS:'...',CHICKEN_ASSEMBLY:'...'};ctx.fillText(names[this.state]||'',w/2,h*.035+17*u);if(this.messageTimer>0&&this.message&&this.state!==STATES.STRANGE_EVENTS){this.ui.bubble(ctx,this.message,h*.14);}}
+
+  drawPreparation(ctx){const l=this.layout(),b=l.board;this.renderer.drawBoard(ctx,b.x,b.y,b.w,b.h);this.renderer.drawFillet(ctx,b.x,b.y-4*l.u,b.w*.64,b.h*.56);ctx.save();ctx.translate(b.x+b.w*.34,b.y+b.h*.07);ctx.rotate(-.48);this.drawKnife(ctx,0,0,l.u);ctx.restore();this.renderer.drawSteam(ctx,b.x+b.w*.36,b.y-b.h*.28,.55,this.stateTime);
+
+    this.ui.label(ctx,'Куриное филе',l.cx,b.y+b.h*.65,Math.max(13,17*l.u),'#fff0d6');this.ui.bubble(ctx,'Нажми на филе, чтобы начать подготовку.',this.H*.36);
+
+  }
+
+  drawKnife(ctx,x,y,u){const c=this.ctx;c.save();c.translate(x,y);c.fillStyle='#4d3025';c.beginPath();c.roundRect(-5*u,-41*u,10*u,39*u,4*u);c.fill();c.fillStyle='#d1d0c8';c.beginPath();c.moveTo(-3*u,-42*u);c.lineTo(3*u,-42*u);c.lineTo(23*u,22*u);c.quadraticCurveTo(4*u,12*u,-3*u,-5*u);c.closePath();c.fill();c.strokeStyle='#ffffffaa';c.lineWidth=1.5;c.beginPath();c.moveTo(1*u,-35*u);c.lineTo(17*u,17*u);c.stroke();c.restore();}
+
+  drawCutting(ctx){const l=this.layout(),b=l.board;this.renderer.drawBoard(ctx,b.x,b.y,b.w,b.h);
+
+    if(this.cuts<6){this.renderer.drawFillet(ctx,b.x,b.y-4*l.u,b.w*.64,b.h*.56,this.cuts);if(this.cutStart&&this.cutEnd){ctx.strokeStyle='#fff6dd';ctx.lineWidth=3*l.u;ctx.setLineDash([6*l.u,4*l.u]);ctx.beginPath();ctx.moveTo(this.cutStart.x,this.cutStart.y);ctx.lineTo(this.cutEnd.x,this.cutEnd.y);ctx.stroke();ctx.setLineDash([]);}
+
+      this.drawKnife(ctx,this.cutEnd?.x??b.x+b.w*.36,this.cutEnd?.y??b.y-b.h*.3,l.u);
+
+    }else{this.pieces.forEach(p=>this.renderer.drawPiece(ctx,p,{raw:true}));}
+
+    this.ui.progress(ctx,l.cx,this.H*.36,Math.min(this.W*.5,300*l.u),this.cuts/6,`НАРЕЗАНО: ${this.cuts}/6`);
+
+    if(this.cuts>=6)this.ui.button(ctx,l.cx,this.H*.9,Math.min(this.W*.7,290*l.u),44*l.u,'ПОДГОТОВИТЬ ПАНИРОВКУ','continueCut',{font:14*l.u});
+
+    else this.ui.bubble(ctx,'Зажми и проведи ножом через филе.',this.H*.29);
+
+  }
+
+  drawBreading(ctx){const l=this.layout(),sources=this.ingredientSourcePositions(),bowls=this.bowlPositions();
+
+    this.pieces.forEach((piece,i)=>{const px=l.w*.16+(i%7)*Math.min(31*l.u,l.w*.045);const py=l.h*.88;this.renderer.drawPiece(ctx,{...piece,x:px,y:py,w:piece.w*.62,h:piece.h*.62,rotation:piece.rotation},{raw:true,shadow:false});});
+
+    sources.forEach((s,i)=>{const item=this.ingredients[i];ctx.save();ctx.fillStyle='#00000033';ctx.beginPath();ctx.ellipse(s.x,s.y+19*l.u,32*l.u,9*l.u,0,0,7);ctx.fill();this.renderer.rounded(ctx,s.x-29*l.u,s.y-28*l.u,58*l.u,48*l.u,7,item.color,'#f1d9b6',2);ctx.fillStyle='#ffffff55';ctx.fillRect(s.x-18*l.u,s.y-20*l.u,5*l.u,28*l.u);ctx.fillStyle='#38251d';ctx.font=`bold ${Math.max(9,11*l.u)}px Georgia`;ctx.textAlign='center';ctx.fillText(item.id==='flour'?'МУКА':item.id==='spice'?'СПЕЦИИ':'СУХАРИ',s.x,s.y+6*l.u);if(this.bowlsDone[item.id]){ctx.fillStyle='#d5f0ad';ctx.font=`${18*l.u}px sans-serif`;ctx.fillText('✓',s.x+28*l.u,s.y-24*l.u);}ctx.restore();});
+
+    bowls.forEach((b,i)=>{const id=b.id;this.renderer.drawBowl(ctx,b.x,b.y,b.r,this.ingredients[i].label,this.ingredients[i].color,this.bowlsDone[id]?1:0);if(this.stirProgress[id]){ctx.fillStyle='#d3e3a8';ctx.font=`bold ${12*l.u}px Georgia`;ctx.textAlign='center';ctx.fillText('ГОТОВО',b.x,b.y+b.r*1.23);}});
+
+    const allAdded=Object.values(this.bowlsDone).every(Boolean),allMixed=Object.keys(this.stirProgress).every(k=>this.mixed(k));
+
+    if(!allAdded){this.ui.bubble(ctx,'Перетащи каждый пакет в миску под ним.',this.H*.29);this.ui.progress(ctx,l.cx,this.H*.40,Math.min(this.W*.48,290*l.u),Object.values(this.bowlsDone).filter(Boolean).length/3,'ИНГРЕДИЕНТЫ');}
+
+    else if(!allMixed){this.ui.bubble(ctx,'Теперь перемешай содержимое каждой миски круговым движением.',this.H*.29);}
+
+    else{this.ui.bubble(ctx,'Панировка готова. Кусочки можно отправлять на сковороду!',this.H*.29);this.ui.button(ctx,l.cx,this.H*.95,Math.min(this.W*.7,300*l.u),40*l.u,'НАЧАТЬ ЖАРИТЬ','continueBread',{font:14*l.u});}
+
+  }
+
+  drawFrying(ctx){const l=this.layout(),pan=l.pan;this.renderer.drawPan(ctx,pan.x,pan.y,pan.rx,pan.ry);this.renderer.drawSteam(ctx,pan.x-pan.rx*.38,pan.y-pan.ry*.5,.8,this.stateTime);this.renderer.drawSteam(ctx,pan.x+pan.rx*.35,pan.y-pan.ry*.56,.65,this.stateTime+1);
+
+    const placed=this.pieces.filter(p=>p.inPan);placed.forEach(p=>{this.renderer.drawPiece(ctx,p,{golden:clamp(p.cookedTime/4.2,0,1)});if(!p.done&&p.elapsed>1.65&&p.side===0){ctx.save();ctx.strokeStyle='#ffe2a4';ctx.lineWidth=2;ctx.setLineDash([4,3]);ctx.beginPath();ctx.arc(p.x,p.y,Math.max(p.w,p.h)*.63,0,Math.PI*2);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle='#fff2d6';ctx.font=`bold ${10*l.u}px Georgia`;ctx.textAlign='center';ctx.fillText('ПЕРЕВЕРНИ',p.x,p.y-p.h*.72);ctx.restore();}}
+
+    );
+
+    this.pieces.filter(p=>!p.inPan).forEach(p=>{const t=this.pieceTrayPosition(p.id);if(!p.dragging){p.x=t.x;p.y=t.y;}this.renderer.drawPiece(ctx,p,{golden:0});});
+
+    const ready=placed.length===this.pieces.length&&this.pieces.every(p=>p.done);
+
+    this.ui.progress(ctx,l.cx,this.H*.34,Math.min(this.W*.54,330*l.u),placed.length/this.pieces.length,`НА СКОВОРОДЕ: ${placed.length}/7`);
+
+    if(ready){this.ui.bubble(ctx,'Идеально! Все кусочки прожарены.',this.H*.26);this.ui.button(ctx,l.cx,this.H*.9,Math.min(this.W*.72,340*l.u),46*l.u,'ВЫЛОЖИТЬ НА ТАРЕЛКУ','plate',{font:14*l.u});}
+
+    else{const flipped=this.pieces.filter(p=>p.inPan&&p.side===1).length;this.ui.bubble(ctx,placed.length<this.pieces.length?'Перетащи все кусочки с подноса в сковороду.':'Нажимай на кусочки, когда появится подсказка «ПЕРЕВЕРНИ».',this.H*.26);this.ui.label(ctx,`ПЕРЕВЁРНУТО: ${flipped}/${placed.length||7}`,l.cx,this.H*.39,Math.max(11,12*l.u),'#f4dfbd');}
+
+  }
+
+  drawPlating(ctx){const l=this.layout(),p=l.plate;this.renderer.drawPlate(ctx,p.x,p.y,p.rx,p.ry);
+
+    // зелень и декоративные дольки
+
+    ctx.save();ctx.translate(p.x,p.y);for(let i=0;i<6;i++){ctx.save();ctx.rotate(i*Math.PI/3);ctx.fillStyle=i%2?'#63874a':'#86a45b';ctx.beginPath();ctx.ellipse(-p.rx*.55,-p.ry*.22,5*l.u,14*l.u,-.3,0,7);ctx.fill();ctx.restore();}ctx.fillStyle='#e3b35e';for(let i=0;i<7;i++){ctx.beginPath();ctx.arc(Math.sin(i*5)*p.rx*.57,Math.cos(i*3)*p.ry*.5,2.2*l.u,0,7);ctx.fill();}ctx.restore();
+
+    this.pieces.filter(q=>q.inPlate).forEach(q=>this.renderer.drawPiece(ctx,q,{golden:1,herb:true}));
+
+    this.pieces.filter(q=>!q.inPlate).forEach(q=>{if(!q.dragging){q.x=lerp(q.x,this.W*.12+(q.id%4)*57*l.u,.04);q.y=this.H*.52+Math.floor(q.id/4)*38*l.u;}this.renderer.drawPiece(ctx,q,{golden:1});});
+
+    this.ui.progress(ctx,l.cx,this.H*.34,Math.min(this.W*.55,320*l.u),this.platedCount/7,`НА ТАРЕЛКЕ: ${this.platedCount}/7`);
+
+    this.ui.bubble(ctx,'Перетащи каждый готовый кусочек на тарелку.',this.H*.26);
+
+    if(this.platedCount===7)this.ui.label(ctx,'ПРИЯТНОГО АППЕТИТА!',l.cx,this.H*.9,Math.max(17,21*l.u),'#f4d7a4');
+
+  }
+
+  drawStrange(ctx){const l=this.layout(),p=l.plate,t=this.horrorTime;this.renderer.drawPlate(ctx,p.x,p.y,p.rx,p.ry);this.pieces.forEach((q,i)=>{const drift=t>4?Math.sin(t*1.8+i*1.7)*4*l.u:0;this.renderer.drawPiece(ctx,{...q,x:q.x+drift,y:q.y+Math.cos(t*1.3+i)*3*l.u,rotation:q.rotation+Math.sin(t+i)*.025},{golden:1});});this.renderer.drawSteam(ctx,p.x,p.y-p.ry*.45,.8,t,true);
+
+    if(t>1.5){ctx.save();ctx.strokeStyle='#d7d9d4aa';ctx.lineWidth=2;ctx.beginPath();ctx.arc(p.x+p.rx*.6,p.y-p.ry*.4,4+Math.sin(t*4)*2,0,7);ctx.stroke();ctx.restore();}
+
+    if(t>5){ctx.fillStyle='#070d10';ctx.globalAlpha=clamp((t-5)/3,0,.24);ctx.fillRect(0,0,this.W,this.H);ctx.globalAlpha=1;}
+
+    if(t<2.7)this.ui.bubble(ctx,'Приятного аппетита!',this.H*.23);
+
+    else if(t<5.2)this.ui.bubble(ctx,'Подожди…',this.H*.23);
+
+    else if(this.showHorrorLine===1)this.ui.bubble(ctx,'Почему они двигаются?..',this.H*.23);
+
+    if(this.showHorrorLine===2)this.ui.bubble(ctx,'Я ведь уже выключил плиту.',this.H*.23);
+
+    if(t>10){ctx.fillStyle=`rgba(0,0,0,${clamp((t-10)/3,0,.36)})`;ctx.fillRect(0,0,this.W,this.H);}
+
+  }
+
+  drawAssembly(ctx){const w=this.W,h=this.H,u=this.unit,t=this.assemblyTime;const p=this.layout().plate;this.renderer.drawPlate(ctx,p.x,p.y,p.rx*1.2,p.ry*1.2);
+
+    // Мясная конструкция собирается в силуэт птицы
+
+    this.pieces.forEach((q,i)=>{const rise=ease(t/3);const bob=Math.sin(t*2.1+i*.7)*1.5*u;this.renderer.drawPiece(ctx,{...q,x:q.x,y:q.y+bob,w:q.w*(1+rise*.05),h:q.h*(1+rise*.05),rotation:q.rotation},{golden:1});});
+
+    if(t>5.2){const alpha=clamp((t-5.2)/1.2,0,1);ctx.save();ctx.globalAlpha=alpha;const cx=w*.5+72*u,cy=h*.53-44*u;ctx.fillStyle='#32180f';ctx.beginPath();ctx.ellipse(cx-10*u,cy,5*u,8*u,0,0,7);ctx.ellipse(cx+13*u,cy,5*u,8*u,0,0,7);ctx.fill();ctx.fillStyle='#e7a43c';ctx.beginPath();ctx.moveTo(cx-4*u,cy+18*u);ctx.lineTo(cx+9*u,cy+18*u);ctx.lineTo(cx+3*u,cy+28*u);ctx.closePath();ctx.fill();ctx.restore();}
+
+    if(t>7)this.ui.label(ctx,'…',w/2,h*.2,Math.max(28,38*u),'#f2dfc4');
+
+    const vignette=ctx.createRadialGradient(w/2,h/2,30,w/2,h/2,Math.max(w,h)*.7);vignette.addColorStop(.25,'#00000000');vignette.addColorStop(1,`rgba(0,0,0,${clamp(t/8*.72,0,.72)})`);ctx.fillStyle=vignette;ctx.fillRect(0,0,w,h);
+
+  }
+
+  drawJumpscare(ctx){const w=this.W,h=this.H,u=this.unit,t=this.stateTime;ctx.fillStyle='#120c0b';ctx.fillRect(0,0,w,h);if(t<.78){const zoom=1+ease(t/.72)*2.7;ctx.save();ctx.translate(w/2,h/2);ctx.scale(zoom,zoom);const rx=w*.26,ry=h*.38;
+
+      const g=ctx.createRadialGradient(-rx*.28,-ry*.5,8,0,0,rx*1.3);g.addColorStop(0,'#f3c77a');g.addColorStop(.45,'#ba6e31');g.addColorStop(1,'#542616');ctx.fillStyle=g;ctx.beginPath();ctx.ellipse(0,0,rx,ry,0,0,7);ctx.fill();ctx.strokeStyle='#f7d38a';ctx.lineWidth=8*u;ctx.stroke();
+
+      // клюв и огромные глаза
+
+      for(const s of [-1,1]){ctx.fillStyle='#f7eee0';ctx.beginPath();ctx.ellipse(s*rx*.43,-ry*.18,rx*.28,ry*.32,0,0,7);ctx.fill();ctx.fillStyle='#180d0b';ctx.beginPath();ctx.ellipse(s*rx*.43,-ry*.16,rx*.12,ry*.22,0,0,7);ctx.fill();ctx.fillStyle='#ffffff';ctx.beginPath();ctx.arc(s*rx*.39,-ry*.27,rx*.055,0,7);ctx.fill();}
+
+      ctx.fillStyle='#eaa52e';ctx.beginPath();ctx.moveTo(-rx*.19,ry*.08);ctx.quadraticCurveTo(0,ry*.34,rx*.2,ry*.08);ctx.lineTo(0,ry*.52);ctx.closePath();ctx.fill();ctx.strokeStyle='#6a2b17';ctx.lineWidth=4;ctx.stroke();
+
+      // крошки по краям
+
+      for(let i=0;i<18;i++){const a=i/18*Math.PI*2;ctx.fillStyle=i%2?'#e4a449':'#7a3a20';ctx.beginPath();ctx.arc(Math.cos(a)*rx*.94,Math.sin(a)*ry*.94,4*u,0,7);ctx.fill();}ctx.restore();
+
+      const flash=Math.max(0,1-Math.abs(t-.22)/.18)*.17;ctx.fillStyle=`rgba(185,15,20,${flash})`;ctx.fillRect(0,0,w,h);
+
+    }else{ctx.fillStyle='#000';ctx.fillRect(0,0,w,h);}}
+
+  drawDeath(ctx){const w=this.W,h=this.H,u=this.unit;ctx.fillStyle='#17090b';ctx.fillRect(0,0,w,h);ctx.save();
+
+    // пиксельная красная текстура
+
+    for(let y=0;y<h;y+=8*u){for(let x=0;x<w;x+=8*u){const n=Math.sin(x*.07+y*.04)+Math.cos(x*.023-y*.05);ctx.fillStyle=n>1?'#7b2024':'#391319';ctx.globalAlpha=.13+Math.abs(n)*.05;ctx.fillRect(x,y,8*u,8*u);}}ctx.globalAlpha=1;
+
+    const haze=ctx.createRadialGradient(w*.5,h*.48,10,w*.5,h*.48,Math.max(w,h)*.72);haze.addColorStop(0,'#9b293344');haze.addColorStop(1,'#050405cc');ctx.fillStyle=haze;ctx.fillRect(0,0,w,h);
+
+    ctx.fillStyle='#d8a0a0';ctx.textAlign='center';ctx.font=`bold ${Math.max(19,30*u)}px monospace`;ctx.shadowColor='#000';ctx.shadowBlur=9;ctx.fillText('МЫ УМЕРЛИ ОТ',w/2,h*.29);ctx.fillStyle='#ff7775';ctx.font=`bold ${Math.max(24,38*u)}px monospace`;ctx.fillText('ГОТОВОЙ КУРИЦЫ',w/2,h*.36);ctx.shadowBlur=0;
+
+    ctx.fillStyle='#e1c4bd';ctx.font=`${Math.max(13,16*u)}px monospace`;ctx.fillText('Вы успешно приготовили ужин.',w/2,h*.46);ctx.fillText('Но, кажется, он приготовил кое-что в ответ.',w/2,h*.50);
+
+    const bw=Math.min(w*.72,330*u),bh=48*u;this.ui.button(ctx,w/2,h*.65,bw,bh,'ВОЗРОДИТЬСЯ','respawn',{dark:true,font:Math.max(13,17*u),text:'#ffe5d4'});this.ui.button(ctx,w/2,h*.75,bw,bh,'В ГЛАВНОЕ МЕНЮ','menu',{dark:true,font:Math.max(13,16*u),text:'#f7d9d0'});
+
+    ctx.fillStyle='#a76a68';ctx.font=`${Math.max(10,12*u)}px monospace`;ctx.fillText('ПОСЛЕДНИЙ РЕЦЕПТ  /  001',w/2,h*.88);ctx.restore();
+
+  }
+
+}
+
+const canvas=document.getElementById('game');
+
+const game=new Game(canvas);
+
+</script>
+
+</body>
+
+</html>
